@@ -1,0 +1,8 @@
+; KHC AudioLink offline test: macOS sandbox profile = no internet, no DNS, only this computer (loopback).
+; Copyright (C) 2026 King's House Church. GPL-3.0-or-later.
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))

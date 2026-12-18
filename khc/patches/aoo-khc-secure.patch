@@ -1,0 +1,203 @@
+diff --git a/aoo/src/net/client.cpp b/aoo/src/net/client.cpp
+index 2be125c..05f540d 100644
+--- a/aoo/src/net/client.cpp
++++ b/aoo/src/net/client.cpp
+@@ -127,7 +127,7 @@ AooError AOO_CALL aoo::net::Client::setup(AooClientSettings& settings)
+ #if AOO_USE_IPV6
+     // try to get global IPv6 address
+     try {
+-        auto ipv6_addr = get_address(ip_address::IPv6, "2001:4860:4860::8888", 80);
++        auto ipv6_addr = get_address(ip_address::IPv6, "2001:4860:4860::8888", 9) /* KHC: route lookup only, UDP connect sends nothing; port 9 so tests can tell it apart */;
+         global_ipv6_addr_ = ip_address(ipv6_addr.name(), udp_client_.port());
+         LOG_DEBUG("AooClient: global IPv6 address: " << global_ipv6_addr_);
+     } catch (const std::exception& e) {
+@@ -138,7 +138,7 @@ AooError AOO_CALL aoo::net::Client::setup(AooClientSettings& settings)
+ 
+     // try to get private IPv4 address
+     try {
+-        auto ipv4_addr = get_address(ip_address::IPv4, "8.8.8.8", 80);
++        auto ipv4_addr = get_address(ip_address::IPv4, "8.8.8.8", 9) /* KHC: route lookup only, UDP connect sends nothing; port 9 so tests can tell it apart */;
+         local_ipv4_addr_ = ip_address(ipv4_addr.name(), udp_client_.port());
+         LOG_DEBUG("AooClient: private IPv4 address: " << local_ipv4_addr_);
+     } catch (const std::exception& e) {
+@@ -1169,7 +1169,10 @@ void Client::do_connect(const ip_host& server, AooSeconds timeout) {
+         LOG_DEBUG("AooClient: try to connect to " << addr);
+         try {
+             tcp_socket_.connect(addr, timeout);
+-            LOG_INFO("AooClient: successfully connected to " << addr);
++            // KHC: encrypt this connection if a KHC network key is set
++            khc_cipher_ = khc::secure::StreamCipher::createIfEnabled(false);
++            LOG_INFO("AooClient: successfully connected to " << addr
++                     << (khc_cipher_ ? " (KHC secure)" : ""));
+             return; // success
+         } catch (const socket_error& e) {
+             err = e;
+@@ -1660,8 +1663,22 @@ void Client::receive_data(){
+     try {
+         auto result = tcp_socket_.receive(buffer, sizeof(buffer));
+         if (result > 0) {
++            // KHC: decrypt + authenticate first; a wrong key or plain server ends the connection
++            std::vector<uint8_t> khcplain;
++            const char *data = buffer;
++            if (khc_cipher_) {
++                if (!khc_cipher_->open((const uint8_t *)buffer, result, khcplain)) {
++                    LOG_ERROR("AooClient: KHC secure: server reply failed authentication "
++                              "(wrong KHC key, or not a KHC secure server)");
++                    close_with_error(socket_error::abort);
++                    return;
++                }
++                if (khcplain.empty()) return; // need more bytes
++                data = (const char *)khcplain.data();
++                result = (decltype(result))khcplain.size();
++            }
+             try {
+-                receiver_.handle_message(buffer, result,
++                receiver_.handle_message(data, result,
+                         [&](const osc::ReceivedPacket& packet) {
+                     osc::ReceivedMessage msg(packet);
+                     handle_server_message(msg, packet.Size());
+@@ -1702,6 +1719,14 @@ void Client::send_server_message(const osc::OutboundPacketStream& msg) {
+     // we know that the buffer is not really constant
+     aoo::to_bytes<int32_t>(msg.Size(), const_cast<char *>(data));
+ 
++    // KHC: encrypt the whole framed message
++    std::vector<uint8_t> khcframe;
++    if (khc_cipher_) {
++        khc_cipher_->seal((const uint8_t *)data, size, khcframe);
++        data = (const char *)khcframe.data();
++        size = khcframe.size();
++    }
++
+     size_t nbytes = 0;
+     while (nbytes < size){
+         try {
+@@ -2120,6 +2145,7 @@ void Client::close_with_error(int err) {
+ void Client::close() {
+     if (tcp_socket_.is_open()){
+         tcp_socket_.close();
++        khc_cipher_.reset(); // KHC
+         LOG_INFO("AooClient: closed connection");
+     }
+ 
+diff --git a/aoo/src/net/client.hpp b/aoo/src/net/client.hpp
+index f5c1f10..e503d46 100644
+--- a/aoo/src/net/client.hpp
++++ b/aoo/src/net/client.hpp
+@@ -7,6 +7,7 @@
+ #include "aoo_client.hpp"
+ 
+ #include "osc_stream_receiver.hpp"
++#include "khc_secure.h" // KHC (King's House Church, 2026): encrypted sign-in channel
+ #include "udp_server.hpp"
+ 
+ #include "common/lockfree.hpp"
+@@ -391,6 +392,7 @@ public:
+ private:
+     // networking
+     tcp_socket tcp_socket_;
++    std::shared_ptr<khc::secure::StreamCipher> khc_cipher_; // KHC: null = plain (compatible) mode
+     udp_client udp_client_;
+     udp_socket event_socket_;
+     std::atomic<bool> quit_{false};
+diff --git a/aoo/src/net/tcp_server.cpp b/aoo/src/net/tcp_server.cpp
+index 642fe1e..2a8ddee 100644
+--- a/aoo/src/net/tcp_server.cpp
++++ b/aoo/src/net/tcp_server.cpp
+@@ -144,6 +144,12 @@ int tcp_server::send(AooId client, const AooByte *data, AooSize size) {
+             // there is some controversy on whether send() in blocking mode
+             // might do partial writes. To be sure, we call send() in a loop.
+             try {
++                std::vector<uint8_t> khcframe; // KHC: encrypt
++                if (c.khc_cipher) {
++                    c.khc_cipher->seal(data, size, khcframe);
++                    data = khcframe.data();
++                    size = khcframe.size();
++                }
+                 int32_t nbytes = 0;
+                 while (nbytes < size) {
+                     auto result = c.socket.send(data + nbytes, size - nbytes);
+@@ -215,7 +221,20 @@ void tcp_server::receive_from_clients() {
+             AooByte buffer[AOO_MAX_PACKET_SIZE];
+             auto result = c.socket.receive(buffer, sizeof(buffer));
+             if (c.id != kAooIdInvalid) {
+-                if (result > 0) {
++                if (result > 0 && c.khc_cipher) {
++                    // KHC: decrypt + authenticate; anything else (plain SonoBus, wrong key) is refused
++                    std::vector<uint8_t> plain;
++                    if (c.khc_cipher->open(buffer, result, plain)) {
++                        if (!plain.empty()) {
++                            receive_handler_(c.id, 0, plain.data(), plain.size(), c.address);
++                        }
++                    } else {
++                        LOG_WARNING("tcp_server: KHC secure: refused connection from " << c.address
++                                    << " (not encrypted with the KHC key)");
++                        handle_client_error(c, EACCES);
++                        close_and_remove_client(i);
++                    }
++                } else if (result > 0) {
+                     // received data
+                     receive_handler_(c.id, 0, buffer, result, c.address);
+                 } else {
+@@ -292,7 +311,16 @@ void tcp_server::accept_client() {
+     try {
+         auto [sock, addr] = listen_socket_.accept();
+         auto sockfd = sock.native_handle();
+-        auto replyfn = [sockfd](const AooByte *data, AooSize size) {
++        // KHC: one cipher per connection (null when the server runs in plain mode)
++        auto khccipher = khc::secure::StreamCipher::createIfEnabled(true);
++        auto replyfn = [sockfd, khccipher](const AooByte *data, AooSize size) {
++            std::vector<uint8_t> khcframe;
++            const AooSize plainsize = size;
++            if (khccipher) {
++                khccipher->seal(data, size, khcframe);
++                data = khcframe.data();
++                size = khcframe.size();
++            }
+             AooSize nbytes = 0;
+             while (nbytes < size) {
+                 auto result = ::send(sockfd, (const char *)data + nbytes, size - nbytes, 0);
+@@ -302,7 +330,7 @@ void tcp_server::accept_client() {
+                     throw socket_error(socket::get_last_error());
+                 }
+             }
+-            return nbytes;
++            return khccipher ? plainsize : nbytes;
+         };
+         auto id = accept_handler_(addr, replyfn);
+         if (id == kAooIdInvalid) {
+@@ -315,11 +343,11 @@ void tcp_server::accept_client() {
+             auto index = stale_clients_.back();
+             stale_clients_.pop_back();
+ 
+-            clients_[index] = client { addr, std::move(sock), id };
++            clients_[index] = client { addr, std::move(sock), id, khccipher };
+             poll_array_[client_index + index].fd = sockfd;
+         } else {
+             // add new client
+-            clients_.push_back(client { addr, std::move(sock), id });
++            clients_.push_back(client { addr, std::move(sock), id, khccipher });
+             pollfd p;
+             p.fd = sockfd;
+             p.events = POLLIN;
+diff --git a/aoo/src/net/tcp_server.hpp b/aoo/src/net/tcp_server.hpp
+index 6224eed..9bd91e1 100644
+--- a/aoo/src/net/tcp_server.hpp
++++ b/aoo/src/net/tcp_server.hpp
+@@ -15,6 +15,9 @@
+ #endif
+ 
+ #include "common/net_utils.hpp"
++#include "khc_secure.h" // KHC (King's House Church, 2026): encrypted sign-in channel
++
++#include <memory>
+ 
+ namespace aoo {
+ 
+@@ -57,6 +60,7 @@ private:
+         ip_address address;
+         tcp_socket socket;
+         AooId id;
++        std::shared_ptr<khc::secure::StreamCipher> khc_cipher; // KHC: null = plain
+     };
+ 
+     bool do_run(double timeout);

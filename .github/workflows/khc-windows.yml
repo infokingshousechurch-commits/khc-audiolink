@@ -1,0 +1,104 @@
+# KHC AudioLink - Windows build + installer on GitHub Actions (free for public repositories).
+# Copyright (C) 2026 King's House Church. GPL-3.0-or-later.
+#
+# Everything is built from source: Opus + libsodium via vcpkg (free, open source), the app with
+# Visual Studio 2022, the installer with Inno Setup 6. Output: KHC_AudioLink-<ver>-Windows-Setup.exe
+# as a downloadable build artifact. The installer is NOT code-signed (Windows SmartScreen will say
+# "unknown publisher"; a signing certificate costs money - only with the Bishop's OK).
+# ASIO is off: the Steinberg ASIO SDK is not downloaded automatically (WASAPI works out of the box).
+name: KHC Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ khc/main ]
+    tags: [ 'khc-v*' ]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      KHC_VERSION: "1.0.0"
+      VCPKG_TRIPLET: x64-windows-static
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply KHC patches (encryption in AOO)
+        shell: bash
+        run: khc/scripts/apply-patches.sh
+
+      - name: Build Opus + libsodium from source (vcpkg)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "opus:$env:VCPKG_TRIPLET" "libsodium:$env:VCPKG_TRIPLET"
+          "DEPS_PREFIX=$env:VCPKG_INSTALLATION_ROOT\installed\$env:VCPKG_TRIPLET" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Crypto unit test
+        shell: pwsh
+        run: |
+          cmake -E make_directory ut
+          $inc = "$env:DEPS_PREFIX\include"; $lib = "$env:DEPS_PREFIX\lib\libsodium.lib"
+          & "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -SkipAutomaticLocation
+          cl /nologo /std:c++17 /EHsc /MT /DSODIUM_STATIC /I khc\secure /I $inc khc\tests\secure_unit_test.cpp khc\secure\khc_secure.cpp $lib advapi32.lib /Fe:ut\secure_unit_test.exe
+          ut\secure_unit_test.exe
+
+      - name: Configure
+        shell: pwsh
+        run: >
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          -DAOO_LOCAL_OPUS=OFF -DKHC_ENABLE_ASIO=OFF
+          -DCMAKE_PREFIX_PATH="$env:DEPS_PREFIX"
+          -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded"
+
+      - name: Build app (+ VST3)
+        run: cmake --build build --config Release --target SonoBus_Standalone SonoBus_VST3 -- /m
+
+      - name: Build KHC room server
+        shell: pwsh
+        run: |
+          cmake -S server -B build-server -G "Visual Studio 17 2022" -A x64 -DAOO_LOCAL_OPUS=OFF -DCMAKE_PREFIX_PATH="$env:DEPS_PREFIX" -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded"
+          cmake --build build-server --config Release --target sonobus_server -- /m
+
+      - name: Stage files + KHC branding for the installer
+        shell: pwsh
+        run: |
+          $s = "stage"; New-Item -ItemType Directory -Force $s, "$s\VST3", "$s\licences" | Out-Null
+          Copy-Item "build\SonoBus_artefacts\Release\Standalone\KHC AudioLink.exe" $s
+          if (Test-Path "build\SonoBus_artefacts\Release\VST3\KHC AudioLink.vst3") { Copy-Item -Recurse "build\SonoBus_artefacts\Release\VST3\KHC AudioLink.vst3" "$s\VST3\" }
+          Copy-Item "build-server\Release\sonobus_server.exe" "$s\khc-audiolink-server.exe"
+          Copy-Item LICENSE "$s\LICENSE.txt"
+          Copy-Item "khc\installer\README-FIRST.txt" "$s\READ ME FIRST.txt"
+          Copy-Item NOTICE.md, THIRD_PARTY_LICENSES.md, CHANGES-KHC.md "$s\licences\"
+          Copy-Item -Recurse khc\licenses\* "$s\licences\"
+          # KHC logo -> installer icon + wizard images (System.Drawing is part of Windows)
+          Add-Type -AssemblyName System.Drawing
+          $logo = [System.Drawing.Image]::FromFile((Resolve-Path "images\khc_icon_256.png"))
+          $bmp = New-Object System.Drawing.Bitmap 256,256; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.DrawImage($logo,0,0,256,256)
+          $ico = [System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $fs=[IO.File]::Create("$s\khc.ico"); $ico.Save($fs); $fs.Close()
+          function Wiz($w,$h,$path){ $b=New-Object System.Drawing.Bitmap $w,$h; $g=[System.Drawing.Graphics]::FromImage($b)
+            $g.Clear([System.Drawing.Color]::FromArgb(0x24,0x08,0x3F)); $m=[Math]::Min($w,$h)-8
+            $g.DrawImage($logo,[int](($w-$m)/2),8,$m,$m); $b.Save($path,[System.Drawing.Imaging.ImageFormat]::Bmp) }
+          Wiz 164 314 "$s\wizard.bmp"; Wiz 55 58 "$s\wizard_small.bmp"
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup --no-progress -y }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DKHCVERSION=$env:KHC_VERSION" "/DSRC=$PWD\stage" /O"$PWD\dist" khc\installer\windows\khc-audiolink.iss
+          Get-FileHash dist\*.exe -Algorithm SHA256 | Format-List
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KHC_AudioLink-Windows
+          path: |
+            dist/*.exe
+            stage/khc-audiolink-server.exe
+          retention-days: 30
